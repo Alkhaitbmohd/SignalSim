@@ -21,9 +21,23 @@
 #define TRAJECTORY_ZERO_ACCRATE 3
 #define TRAJECTORY_ZERO_DEGREE 4
 #define TRAJECTORY_NEGATIVE 5
+#define TRAJECTORY_INVALID_TRANSITION 6
 
-enum TrajectoryType { TrajTypeUnknown = 0, TrajTypeConstSpeed, TrajTypeConstAcc, TrajTypeVerticalAcc, TrajTypeJerk, TrajTypeHorizontalCircular };
+enum TrajectoryType { TrajTypeUnknown = 0, TrajTypeConstSpeed, TrajTypeConstAcc, TrajTypeVerticalAcc, TrajTypeJerk, TrajTypeHorizontalCircular, TrajTypeKepler };
 enum TrajectoryDataType { TrajDataUnknown = 0, TrajDataTimeSpan, TrajDataAcceleration, TrajDataSpeed, TrajDataAccRate, TrajDataAngle, TrajDataAngularRate, TrajDataRadius };
+
+// Classical Keplerian orbital elements at trajectory t=0.
+// Frame convention: ECI and ECEF coincide at t=0 (matches SignalSim's existing
+// GLONASS handling). All angles in radians, semi-major axis in metres.
+typedef struct
+{
+	double a;       // semi-major axis [m]
+	double e;       // eccentricity (dimensionless)
+	double i;       // inclination [rad]
+	double Omega;   // right ascension of ascending node [rad]
+	double omega;   // argument of perigee [rad]
+	double nu0;     // true anomaly at t=0 [rad]
+} KeplerElements;
 
 class CTrajectorySegment
 {
@@ -85,6 +99,18 @@ public:
 	KINEMATIC_INFO GetPosVel(double RelativeTime);
 };
 
+// Two-body Keplerian propagator. Single-segment use only (rejects chaining)
+// per Stage 8 Part 1.12a scope. m_StartPosVel is computed from m_Elements at
+// segment construction; SetSegmentParam's DataType*/Data* arguments are
+// ignored — Kepler segments are appended via CTrajectory::AppendTrajectoryKepler.
+class CTrajectoryKepler : public CTrajectorySegment
+{
+public:
+	KeplerElements m_Elements;
+	int SetSegmentParam(CTrajectorySegment *PrevSegment, TrajectoryDataType DataType1, double Data1, TrajectoryDataType DataType2, double Data2);
+	KINEMATIC_INFO GetPosVel(double RelativeTime);
+};
+
 class CTrajectory
 {
 public:
@@ -97,6 +123,7 @@ public:
 
 	void ClearTrajectoryList();
 	int AppendTrajectory(TrajectoryType TrajType, TrajectoryDataType DataType1, double Data1, TrajectoryDataType DataType2, double Data2);
+	int AppendTrajectoryKepler(const KeplerElements &Elements, double DurationSec);
 	void ResetTrajectoryTime();
 	BOOL GetNextPosVelECEF(double TimeStep, KINEMATIC_INFO &PosVel);
 	BOOL GetNextPosVelLLA(double TimeStep, LLA_POSITION &Position, LOCAL_SPEED &Velocity);
