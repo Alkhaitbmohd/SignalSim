@@ -12,6 +12,7 @@
 
 #include "ConstVal.h"
 #include "JsonInterpreter.h"
+#include "MessageOutput.h"
 
 static const char *KeyDictionaryListParam[] = {
 //       0            1             2           3         4         5        6      7            8
@@ -52,8 +53,16 @@ static const char *KeyDictionaryListTrajectoryList[] = {
 	"type", "duration", "acceleration", "speed", "rate", "angle", "rate", "radius", "time",	// "rate" at index 6 reserved for angle rate
 };
 static const char *DictionaryListTrajectoryType[] = {
-//     0          1            2           3          4
-	"Const", "ConstAcc", "VerticalAcc", "Jerk", "HorizontalTurn",
+//     0          1            2           3          4              5
+	"Const", "ConstAcc", "VerticalAcc", "Jerk", "HorizontalTurn", "Kepler",
+};
+// Field keys for a Kepler segment (read in AssignTrajectoryList's Kepler
+// branch). Index meanings:
+//   0: type, 1: duration, 2: semiMajorAxis, 3: eccentricity,
+//   4: inclinationDeg, 5: raanDeg, 6: argPerigeeDeg, 7: trueAnomalyDeg
+static const char *KeyDictionaryListKepler[] = {
+	"type", "duration", "semiMajorAxis", "eccentricity",
+	"inclinationDeg", "raanDeg", "argPerigeeDeg", "trueAnomalyDeg",
 };
 static const char *DictionaryListOutputType[] = {
 //      0             1            2          3
@@ -405,6 +414,54 @@ int AssignStartVelocity(JsonObject *Object, LOCAL_SPEED &StartVel, KINEMATIC_INF
 	return Type;
 }
 
+// Probe a segment object for "type":"Kepler" without consuming the iterator.
+// Returns TRUE if this segment should be parsed as a Kepler segment.
+static BOOL IsKeplerSegment(JsonObject *Inner)
+{
+	for (JsonObject *o = Inner; o; o = o->GetNextObject())
+	{
+		if (o->Type == JsonObject::ValueTypeString && strcmp(o->Key, "type") == 0)
+		{
+			if (strcmp(o->String, "Kepler") == 0)
+				return TRUE;
+			return FALSE;
+		}
+	}
+	return FALSE;
+}
+
+// Parse a Kepler segment object into KeplerElements + duration.
+// Returns TRUE if all required fields are present.
+static BOOL ParseKeplerSegment(JsonObject *Inner, KeplerElements &Elements, double &Duration)
+{
+	unsigned int seen = 0;
+	Elements.a = Elements.e = Elements.i = 0.0;
+	Elements.Omega = Elements.omega = Elements.nu0 = 0.0;
+	Duration = 0.0;
+	for (JsonObject *o = Inner; o; o = o->GetNextObject())
+	{
+		switch (SearchDictionary(o->Key, PARAMETER(KeyDictionaryListKepler)))
+		{
+		case 1: Duration    = GET_DOUBLE_VALUE(o); seen |= 1u<<1; break;
+		case 2: Elements.a  = GET_DOUBLE_VALUE(o); seen |= 1u<<2; break;
+		case 3: Elements.e  = GET_DOUBLE_VALUE(o); seen |= 1u<<3; break;
+		case 4: Elements.i     = DEG2RAD(GET_DOUBLE_VALUE(o)); seen |= 1u<<4; break;
+		case 5: Elements.Omega = DEG2RAD(GET_DOUBLE_VALUE(o)); seen |= 1u<<5; break;
+		case 6: Elements.omega = DEG2RAD(GET_DOUBLE_VALUE(o)); seen |= 1u<<6; break;
+		case 7: Elements.nu0   = DEG2RAD(GET_DOUBLE_VALUE(o)); seen |= 1u<<7; break;
+		}
+	}
+	const unsigned int required = (1u<<1)|(1u<<2)|(1u<<3)|(1u<<4)|(1u<<5)|(1u<<6)|(1u<<7);
+	if ((seen & required) != required)
+	{
+		MessagePrint(MSG_LEVEL_ERROR,
+			"Kepler trajectory segment missing one of {duration, semiMajorAxis, "
+			"eccentricity, inclinationDeg, raanDeg, argPerigeeDeg, trueAnomalyDeg}\n");
+		return FALSE;
+	}
+	return TRUE;
+}
+
 BOOL AssignTrajectoryList(JsonObject *Object, CTrajectory &Trajectory)
 {
 	TrajectoryType Type;
@@ -415,7 +472,23 @@ BOOL AssignTrajectoryList(JsonObject *Object, CTrajectory &Trajectory)
 	Trajectory.ClearTrajectoryList();
 	for (; Object; Object = Object->GetNextObject())
 	{
-		Type = GetTrajectorySegment(Object->GetFirstObject(), DataType1, Data1, DataType2, Data2);
+		JsonObject *Inner = Object->GetFirstObject();
+		if (IsKeplerSegment(Inner))
+		{
+			KeplerElements Elements;
+			double Duration;
+			if (!ParseKeplerSegment(Inner, Elements, Duration))
+			{
+				AllSegmentOK = FALSE;
+				continue;
+			}
+			HasValidSegment = TRUE;
+			AllSegmentOK = AllSegmentOK &&
+				(Trajectory.AppendTrajectoryKepler(Elements, Duration) == TRAJECTORY_NO_ERR);
+			continue;
+		}
+
+		Type = GetTrajectorySegment(Inner, DataType1, Data1, DataType2, Data2);
 		if (Type != TrajTypeUnknown)
 		{
 			HasValidSegment = TRUE;
