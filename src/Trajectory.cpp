@@ -599,6 +599,14 @@ int CTrajectory::AppendTrajectory(TrajectoryType TrajType, TrajectoryDataType Da
 		TrajectorySegment = new CTrajectoryJerk;
 	else if (TrajType == TrajTypeHorizontalCircular)
 		TrajectorySegment = new CTrajectoryHorizontalCircular;
+	else if (TrajType == TrajTypeKepler)
+	{
+		// Kepler segments must use AppendTrajectoryKepler — the
+		// (DataType,double)*2 envelope cannot carry orbital elements.
+		MessagePrint(MSG_LEVEL_ERROR,
+			"TrajTypeKepler must be appended via AppendTrajectoryKepler, not AppendTrajectory\n");
+		return TRAJECTORY_INVALID_PARAM;
+	}
 	else
 	{
 		MessagePrint(MSG_LEVEL_ERROR, "Unknown trajectory type\n");
@@ -625,6 +633,39 @@ int CTrajectory::AppendTrajectory(TrajectoryType TrajType, TrajectoryDataType Da
 	}
 
 	return ReturnValue;
+}
+
+int CTrajectory::AppendTrajectoryKepler(const KeplerElements &Elements, double DurationSec)
+{
+	if (DurationSec <= 0.0)
+	{
+		MessagePrint(MSG_LEVEL_ERROR, "Kepler trajectory duration must be positive\n");
+		return TRAJECTORY_INVALID_PARAM;
+	}
+	if (GetLastSegment() != NULL)
+	{
+		// Per Stage 8 Part 1.12a scope: single-segment Kepler trajectories only.
+		MessagePrint(MSG_LEVEL_ERROR,
+			"Kepler segments cannot follow another segment (1.12a single-segment scope)\n");
+		return TRAJECTORY_INVALID_TRANSITION;
+	}
+
+	CTrajectoryKepler *Segment = new CTrajectoryKepler;
+	Segment->m_Elements = Elements;
+	Segment->m_TimeSpan = DurationSec;
+
+	int rc = Segment->SetSegmentParam(NULL, TrajDataUnknown, 0.0, TrajDataUnknown, 0.0);
+	if (rc != TRAJECTORY_NO_ERR)
+	{
+		delete Segment;
+		return rc;
+	}
+
+	m_pTrajectoryList = Segment;
+	// Update CTrajectory's cached init-pos/vel so consumers that call
+	// GetInitPosVel() see the orbit's t=0 state, not the LLA placeholder.
+	m_InitPosVel = Segment->m_StartPosVel;
+	return TRAJECTORY_NO_ERR;
 }
 
 void CTrajectory::ResetTrajectoryTime()
