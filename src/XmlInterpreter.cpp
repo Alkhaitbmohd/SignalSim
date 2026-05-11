@@ -494,7 +494,7 @@ BOOL ProcessSignalPower(CXmlElement *Element, CPowerControl &CPowerControl)
 					unit = 2;
 			}
 			if (strcmp(SubElement->GetText(), "default") == 0)
-				SignalPower.CN0 = -1.0;
+				SignalPower.CN0 = -1000.0;	// sentinel; consumer uses < -100 as "use default"
 			else
 			{
 				switch (unit)

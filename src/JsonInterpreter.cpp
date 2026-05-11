@@ -14,8 +14,18 @@
 #include "JsonInterpreter.h"
 
 static const char *KeyDictionaryListParam[] = {
-//       0            1             2           3         4         5        6      7            8
-	"initTime", "trajectory", "ephemeris", "almanac", "output", "power", "delay", "time", "navigationData"
+//       0            1             2           3         4         5        6      7            8                9
+	"initTime", "trajectory", "ephemeris", "almanac", "output", "power", "delay", "time", "navigationData", "signal_gating"
+};
+
+static const char *KeyDictionaryListGating[] = {
+//      0         1                2          3            4
+	"prn", "constellation", "start_s", "end_s", "attenuation_db",
+};
+
+static const char *DictionaryListGatingConstellation[] = {
+//     0       1         2          3
+	"gps", "bds", "galileo", "glonass",
 };
 static const char *KeyDictionaryListTime[] = {
 //     0      1        2          3         4      5        6       7        8
@@ -95,6 +105,8 @@ static BOOL MaskOutSatellite(int system, int svid, OUTPUT_PARAM &OutputParam);
 static BOOL ProcessSystemSelect(JsonObject *Object, OUTPUT_PARAM &OutputParam);
 static BOOL ProcessSignalPower(JsonObject *Object, CPowerControl &PowerControl);
 static BOOL ProcessPowerValue(JsonObject *Object, int system, int *svlist, int sv_number, CPowerControl &PowerControl);
+static BOOL SetSignalGating(JsonObject *Object, CPowerControl &PowerControl);
+static BOOL ProcessGatingEntry(JsonObject *Object, CPowerControl &PowerControl);
 static double FormatLonLat(double Value, int Format);
 static double FormatSpeed(double Value, int Format);
 
@@ -122,6 +134,8 @@ BOOL AssignParameters(JsonObject *Object, PUTC_TIME UtcTime, PLLA_POSITION Start
 			if (PowerControl) SetPowerControl(Object->GetFirstObject(), *PowerControl); break;
 		case 6:	// "delay"
 			if (DelayConfig) SetDelayConfig(Object->GetFirstObject(), *DelayConfig); break;
+		case 9:	// "signal_gating"
+			if (PowerControl) SetSignalGating(Object, *PowerControl); break;
 		}
 		
 	}
@@ -718,8 +732,10 @@ BOOL ProcessPowerValue(JsonObject *Object, int system, int *svlist, int sv_numbe
 			case 1: SignalPower.CN0 = GET_DOUBLE_VALUE(Object) - PowerControl.NoiseFloor; break;
 			case 2: SignalPower.CN0 = GET_DOUBLE_VALUE(Object) - PowerControl.NoiseFloor + 30; break;
 			}
+			// Negative dBHz input → "use default" sentinel (consumer-side
+			// check is CN0 < -100).
 			if (unit == 0 && SignalPower.CN0 < 0)
-				SignalPower.CN0 = -1.0;
+				SignalPower.CN0 = -1000.0;
 			break;
 		case 9:		// "epoch"
 		case 10:	// "time"
@@ -745,6 +761,86 @@ BOOL ProcessPowerValue(JsonObject *Object, int system, int *svlist, int sv_numbe
 
 BOOL SetDelayConfig(JsonObject *Object, DELAY_CONFIG &DelayConfig)
 {
+	return TRUE;
+}
+
+// Stage 7.5: per-PRN time-windowed signal gating. Friendly schema atop the
+// existing PowerControl SIGNAL_POWER array; each entry expands to a
+// start-window and end-window SIGNAL_POWER element. Used to simulate
+// single-channel outages for virtual-tracking-channel validation.
+BOOL SetSignalGating(JsonObject *Object, CPowerControl &PowerControl)
+{
+	JsonObject *Entry;
+
+	if (!Object)
+		return TRUE;
+	if (Object->Type == JsonObject::ValueTypeArray)
+	{
+		for (Entry = Object->GetFirstObject(); Entry; Entry = Entry->GetNextObject())
+		{
+			if (Entry->Type == JsonObject::ValueTypeObject)
+				ProcessGatingEntry(Entry->GetFirstObject(), PowerControl);
+		}
+	}
+	else if (Object->Type == JsonObject::ValueTypeObject)
+		ProcessGatingEntry(Object->GetFirstObject(), PowerControl);
+
+	PowerControl.Sort();
+	return TRUE;
+}
+
+BOOL ProcessGatingEntry(JsonObject *Object, CPowerControl &PowerControl)
+{
+	int prn = 0, system = -1;
+	double start_s = 0.0, end_s = 0.0, attenuation_db = 0.0;
+	SIGNAL_POWER SignalPower;
+
+	for (; Object; Object = Object->GetNextObject())
+	{
+		switch (SearchDictionary(Object->Key, PARAMETER(KeyDictionaryListGating)))
+		{
+		case 0: // "prn"
+			prn = (int)GET_DOUBLE_VALUE(Object); break;
+		case 1: // "constellation"
+			if (Object->Type == JsonObject::ValueTypeString)
+				system = SearchDictionary(Object->String, PARAMETER(DictionaryListGatingConstellation));
+			break;
+		case 2: // "start_s"
+			start_s = GET_DOUBLE_VALUE(Object); break;
+		case 3: // "end_s"
+			end_s = GET_DOUBLE_VALUE(Object); break;
+		case 4: // "attenuation_db"
+			attenuation_db = GET_DOUBLE_VALUE(Object); break;
+		}
+	}
+
+	if (prn <= 0 || system < 0 || end_s <= start_s)
+		return FALSE;
+
+	// Constellation dictionary index 0..3 maps to GnssSystem (GpsSystem=1,
+	// BdsSystem=2, GalileoSystem=3, GlonassSystem=4 in BasicTypes.h).
+	int gnss_system;
+	switch (system)
+	{
+	case 0: gnss_system = GpsSystem; break;
+	case 1: gnss_system = BdsSystem; break;
+	case 2: gnss_system = GalileoSystem; break;
+	case 3: gnss_system = GlonassSystem; break;
+	default: return FALSE;
+	}
+
+	// Start-of-window: attenuate by N dB relative to InitCN0.
+	SignalPower.system = gnss_system;
+	SignalPower.svid = prn;
+	SignalPower.time = (int)(start_s * 1000.0 + 0.5);
+	SignalPower.CN0 = PowerControl.InitCN0 - attenuation_db;
+	PowerControl.AddControlElement(&SignalPower);
+
+	// End-of-window: restore to default (sentinel < -100).
+	SignalPower.time = (int)(end_s * 1000.0 + 0.5);
+	SignalPower.CN0 = -1000.0;
+	PowerControl.AddControlElement(&SignalPower);
+
 	return TRUE;
 }
 

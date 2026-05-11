@@ -196,7 +196,11 @@ void GetSatelliteCN0(int PowerListCount, SIGNAL_POWER PowerList[], double Defaul
 	{
 		if ((PowerList[i].svid == SatelliteParam->svid || PowerList[i].svid == 0) && PowerList[i].system == SatelliteParam->system)
 		{
-			if (PowerList[i].CN0 < 0)
+			// CN0 < -100 dB-Hz reserved as "use default" sentinel; anything
+			// in [-100, +∞) is treated as an absolute dB-Hz value (enables
+			// negative absolute CN0 for signal-gating outage scenarios and
+			// fixes a latent dBm/dBW sentinel collision).
+			if (PowerList[i].CN0 < -100)
 			{
 				CN0 = DefaultCN0;
 				switch (Adjust)
@@ -552,7 +556,9 @@ void CSatelliteParam::UpdateCN0(int PowerListCount, SIGNAL_POWER PowerList[])
 	{
 		if ((PowerList[i].svid == svid || PowerList[i].svid == 0) && PowerList[i].system == system)
 		{
-			if (PowerList[i].CN0 < 0)
+			// See GetSatelliteCN0: CN0 < -100 dB-Hz = "use default" sentinel;
+			// anything in [-100, +∞) is an absolute dB-Hz value.
+			if (PowerList[i].CN0 < -100)
 			{
 				NewCN0 = CN0Default;
 				switch (CN0Adjust)
