@@ -12,10 +12,21 @@
 
 #include "ConstVal.h"
 #include "JsonInterpreter.h"
+#include "MessageOutput.h"
 
 static const char *KeyDictionaryListParam[] = {
-//       0            1             2           3         4         5        6      7            8
-	"initTime", "trajectory", "ephemeris", "almanac", "output", "power", "delay", "time", "navigationData"
+//       0            1             2           3         4         5        6      7            8                9
+	"initTime", "trajectory", "ephemeris", "almanac", "output", "power", "delay", "time", "navigationData", "signal_gating"
+};
+
+static const char *KeyDictionaryListGating[] = {
+//      0         1                2          3            4
+	"prn", "constellation", "start_s", "end_s", "attenuation_db",
+};
+
+static const char *DictionaryListGatingConstellation[] = {
+//     0       1         2          3
+	"gps", "bds", "galileo", "glonass",
 };
 static const char *KeyDictionaryListTime[] = {
 //     0      1        2          3         4      5        6       7        8
@@ -52,8 +63,16 @@ static const char *KeyDictionaryListTrajectoryList[] = {
 	"type", "duration", "acceleration", "speed", "rate", "angle", "rate", "radius", "time",	// "rate" at index 6 reserved for angle rate
 };
 static const char *DictionaryListTrajectoryType[] = {
-//     0          1            2           3          4
-	"Const", "ConstAcc", "VerticalAcc", "Jerk", "HorizontalTurn",
+//     0          1            2           3          4              5
+	"Const", "ConstAcc", "VerticalAcc", "Jerk", "HorizontalTurn", "Kepler",
+};
+// Field keys for a Kepler segment (read in AssignTrajectoryList's Kepler
+// branch). Index meanings:
+//   0: type, 1: duration, 2: semiMajorAxis, 3: eccentricity,
+//   4: inclinationDeg, 5: raanDeg, 6: argPerigeeDeg, 7: trueAnomalyDeg
+static const char *KeyDictionaryListKepler[] = {
+	"type", "duration", "semiMajorAxis", "eccentricity",
+	"inclinationDeg", "raanDeg", "argPerigeeDeg", "trueAnomalyDeg",
 };
 static const char *DictionaryListOutputType[] = {
 //      0             1            2          3
@@ -95,6 +114,8 @@ static BOOL MaskOutSatellite(int system, int svid, OUTPUT_PARAM &OutputParam);
 static BOOL ProcessSystemSelect(JsonObject *Object, OUTPUT_PARAM &OutputParam);
 static BOOL ProcessSignalPower(JsonObject *Object, CPowerControl &PowerControl);
 static BOOL ProcessPowerValue(JsonObject *Object, int system, int *svlist, int sv_number, CPowerControl &PowerControl);
+static BOOL SetSignalGating(JsonObject *Object, CPowerControl &PowerControl);
+static BOOL ProcessGatingEntry(JsonObject *Object, CPowerControl &PowerControl);
 static double FormatLonLat(double Value, int Format);
 static double FormatSpeed(double Value, int Format);
 
@@ -122,6 +143,8 @@ BOOL AssignParameters(JsonObject *Object, PUTC_TIME UtcTime, PLLA_POSITION Start
 			if (PowerControl) SetPowerControl(Object->GetFirstObject(), *PowerControl); break;
 		case 6:	// "delay"
 			if (DelayConfig) SetDelayConfig(Object->GetFirstObject(), *DelayConfig); break;
+		case 9:	// "signal_gating"
+			if (PowerControl) SetSignalGating(Object, *PowerControl); break;
 		}
 		
 	}
@@ -405,6 +428,54 @@ int AssignStartVelocity(JsonObject *Object, LOCAL_SPEED &StartVel, KINEMATIC_INF
 	return Type;
 }
 
+// Probe a segment object for "type":"Kepler" without consuming the iterator.
+// Returns TRUE if this segment should be parsed as a Kepler segment.
+static BOOL IsKeplerSegment(JsonObject *Inner)
+{
+	for (JsonObject *o = Inner; o; o = o->GetNextObject())
+	{
+		if (o->Type == JsonObject::ValueTypeString && strcmp(o->Key, "type") == 0)
+		{
+			if (strcmp(o->String, "Kepler") == 0)
+				return TRUE;
+			return FALSE;
+		}
+	}
+	return FALSE;
+}
+
+// Parse a Kepler segment object into KeplerElements + duration.
+// Returns TRUE if all required fields are present.
+static BOOL ParseKeplerSegment(JsonObject *Inner, KeplerElements &Elements, double &Duration)
+{
+	unsigned int seen = 0;
+	Elements.a = Elements.e = Elements.i = 0.0;
+	Elements.Omega = Elements.omega = Elements.nu0 = 0.0;
+	Duration = 0.0;
+	for (JsonObject *o = Inner; o; o = o->GetNextObject())
+	{
+		switch (SearchDictionary(o->Key, PARAMETER(KeyDictionaryListKepler)))
+		{
+		case 1: Duration    = GET_DOUBLE_VALUE(o); seen |= 1u<<1; break;
+		case 2: Elements.a  = GET_DOUBLE_VALUE(o); seen |= 1u<<2; break;
+		case 3: Elements.e  = GET_DOUBLE_VALUE(o); seen |= 1u<<3; break;
+		case 4: Elements.i     = DEG2RAD(GET_DOUBLE_VALUE(o)); seen |= 1u<<4; break;
+		case 5: Elements.Omega = DEG2RAD(GET_DOUBLE_VALUE(o)); seen |= 1u<<5; break;
+		case 6: Elements.omega = DEG2RAD(GET_DOUBLE_VALUE(o)); seen |= 1u<<6; break;
+		case 7: Elements.nu0   = DEG2RAD(GET_DOUBLE_VALUE(o)); seen |= 1u<<7; break;
+		}
+	}
+	const unsigned int required = (1u<<1)|(1u<<2)|(1u<<3)|(1u<<4)|(1u<<5)|(1u<<6)|(1u<<7);
+	if ((seen & required) != required)
+	{
+		MessagePrint(MSG_LEVEL_ERROR,
+			"Kepler trajectory segment missing one of {duration, semiMajorAxis, "
+			"eccentricity, inclinationDeg, raanDeg, argPerigeeDeg, trueAnomalyDeg}\n");
+		return FALSE;
+	}
+	return TRUE;
+}
+
 BOOL AssignTrajectoryList(JsonObject *Object, CTrajectory &Trajectory)
 {
 	TrajectoryType Type;
@@ -415,7 +486,23 @@ BOOL AssignTrajectoryList(JsonObject *Object, CTrajectory &Trajectory)
 	Trajectory.ClearTrajectoryList();
 	for (; Object; Object = Object->GetNextObject())
 	{
-		Type = GetTrajectorySegment(Object->GetFirstObject(), DataType1, Data1, DataType2, Data2);
+		JsonObject *Inner = Object->GetFirstObject();
+		if (IsKeplerSegment(Inner))
+		{
+			KeplerElements Elements;
+			double Duration;
+			if (!ParseKeplerSegment(Inner, Elements, Duration))
+			{
+				AllSegmentOK = FALSE;
+				continue;
+			}
+			HasValidSegment = TRUE;
+			AllSegmentOK = AllSegmentOK &&
+				(Trajectory.AppendTrajectoryKepler(Elements, Duration) == TRAJECTORY_NO_ERR);
+			continue;
+		}
+
+		Type = GetTrajectorySegment(Inner, DataType1, Data1, DataType2, Data2);
 		if (Type != TrajTypeUnknown)
 		{
 			HasValidSegment = TRUE;
@@ -718,8 +805,10 @@ BOOL ProcessPowerValue(JsonObject *Object, int system, int *svlist, int sv_numbe
 			case 1: SignalPower.CN0 = GET_DOUBLE_VALUE(Object) - PowerControl.NoiseFloor; break;
 			case 2: SignalPower.CN0 = GET_DOUBLE_VALUE(Object) - PowerControl.NoiseFloor + 30; break;
 			}
+			// Negative dBHz input → "use default" sentinel (consumer-side
+			// check is CN0 < -100).
 			if (unit == 0 && SignalPower.CN0 < 0)
-				SignalPower.CN0 = -1.0;
+				SignalPower.CN0 = -1000.0;
 			break;
 		case 9:		// "epoch"
 		case 10:	// "time"
@@ -745,6 +834,86 @@ BOOL ProcessPowerValue(JsonObject *Object, int system, int *svlist, int sv_numbe
 
 BOOL SetDelayConfig(JsonObject *Object, DELAY_CONFIG &DelayConfig)
 {
+	return TRUE;
+}
+
+// Stage 7.5: per-PRN time-windowed signal gating. Friendly schema atop the
+// existing PowerControl SIGNAL_POWER array; each entry expands to a
+// start-window and end-window SIGNAL_POWER element. Used to simulate
+// single-channel outages for virtual-tracking-channel validation.
+BOOL SetSignalGating(JsonObject *Object, CPowerControl &PowerControl)
+{
+	JsonObject *Entry;
+
+	if (!Object)
+		return TRUE;
+	if (Object->Type == JsonObject::ValueTypeArray)
+	{
+		for (Entry = Object->GetFirstObject(); Entry; Entry = Entry->GetNextObject())
+		{
+			if (Entry->Type == JsonObject::ValueTypeObject)
+				ProcessGatingEntry(Entry->GetFirstObject(), PowerControl);
+		}
+	}
+	else if (Object->Type == JsonObject::ValueTypeObject)
+		ProcessGatingEntry(Object->GetFirstObject(), PowerControl);
+
+	PowerControl.Sort();
+	return TRUE;
+}
+
+BOOL ProcessGatingEntry(JsonObject *Object, CPowerControl &PowerControl)
+{
+	int prn = 0, system = -1;
+	double start_s = 0.0, end_s = 0.0, attenuation_db = 0.0;
+	SIGNAL_POWER SignalPower;
+
+	for (; Object; Object = Object->GetNextObject())
+	{
+		switch (SearchDictionary(Object->Key, PARAMETER(KeyDictionaryListGating)))
+		{
+		case 0: // "prn"
+			prn = (int)GET_DOUBLE_VALUE(Object); break;
+		case 1: // "constellation"
+			if (Object->Type == JsonObject::ValueTypeString)
+				system = SearchDictionary(Object->String, PARAMETER(DictionaryListGatingConstellation));
+			break;
+		case 2: // "start_s"
+			start_s = GET_DOUBLE_VALUE(Object); break;
+		case 3: // "end_s"
+			end_s = GET_DOUBLE_VALUE(Object); break;
+		case 4: // "attenuation_db"
+			attenuation_db = GET_DOUBLE_VALUE(Object); break;
+		}
+	}
+
+	if (prn <= 0 || system < 0 || end_s <= start_s)
+		return FALSE;
+
+	// Constellation dictionary index 0..3 maps to GnssSystem (GpsSystem=1,
+	// BdsSystem=2, GalileoSystem=3, GlonassSystem=4 in BasicTypes.h).
+	int gnss_system;
+	switch (system)
+	{
+	case 0: gnss_system = GpsSystem; break;
+	case 1: gnss_system = BdsSystem; break;
+	case 2: gnss_system = GalileoSystem; break;
+	case 3: gnss_system = GlonassSystem; break;
+	default: return FALSE;
+	}
+
+	// Start-of-window: attenuate by N dB relative to InitCN0.
+	SignalPower.system = gnss_system;
+	SignalPower.svid = prn;
+	SignalPower.time = (int)(start_s * 1000.0 + 0.5);
+	SignalPower.CN0 = PowerControl.InitCN0 - attenuation_db;
+	PowerControl.AddControlElement(&SignalPower);
+
+	// End-of-window: restore to default (sentinel < -100).
+	SignalPower.time = (int)(end_s * 1000.0 + 0.5);
+	SignalPower.CN0 = -1000.0;
+	PowerControl.AddControlElement(&SignalPower);
+
 	return TRUE;
 }
 

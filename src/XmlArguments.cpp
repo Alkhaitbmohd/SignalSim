@@ -64,6 +64,8 @@ const char *StartTimeElements[] = { "Week", "LeapYear", "Day", "Second", "Year",
 const char *StartPosElements[] = { "Longitude", "Latitude", "Altitude", "x", "y", "z", NULL };
 const char *StartVelElements[] = { "Speed", "Course", "East", "North", "Up", NULL };
 const char *TrajectoryElements[] = { "InitPosition", "InitVelocity", "TrajectoryList", NULL };
+// TODO(Stage 8 Part 1.12b): add "Kepler" support in the XML parser to mirror
+// the JSON parser's CTrajectoryKepler hook (src/JsonInterpreter.cpp).
 const char *TrajectoryTypeElements[] = { "Const", "ConstAcc", "VerticalAcc", "Jerk", "HorizontalTurn", NULL };
 const char *TrajectoryArgumentElements[] = { "TimeSpan", "Acceleration", "Speed", "AccRate", "TurnAngle", "AngularRate", "Radius", NULL };
 const char *OutputParamElements[] = { "Interval", "Name", "ConfigParam", "SystemSelect", NULL };

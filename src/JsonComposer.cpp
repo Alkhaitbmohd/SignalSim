@@ -71,6 +71,8 @@ static const char *DictionaryListTrajectoryType[] = {
 //     0          1            2           3          4
 	"Const", "ConstAcc", "VerticalAcc", "Jerk", "HorizontalTurn",
 };
+// TODO(Stage 8 Part 1.12b): add "Kepler" round-trip serialisation here
+// (parser side already supports "Kepler" — see src/JsonInterpreter.cpp).
 static const char *KeyDictionaryListTrajectoryList[] = {
 //     0         1             2           3        4       5        6
 	"type", "duration", "acceleration", "speed", "rate", "angle", "radius",
